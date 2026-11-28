@@ -1,28 +1,27 @@
 # pi-desktop-patches
 
-Small, reversible patches for [PI-Desktop](https://github.com/vastsa/PI-Desktop) that work around problems
-outside PI's control, such as third-party API proxies that return slightly malformed responses.
+[PI-Desktop](https://github.com/vastsa/PI-Desktop) 的一组小型、可回滚补丁，用于绕过 PI 自身无法控制的问题，例如第三方 API 中转返回的响应格式有瑕疵。
 
-Each patch:
+每个补丁都遵循以下约定：
 
-- lives in its own folder with a README, a patch script and a test;
-- modifies the installed application only after locating its exact target, and changes nothing otherwise;
-- keeps a backup of every file it touches and can be reverted with one command;
-- is idempotent, so running it twice is safe.
+- 独立成目录，包含说明文档、补丁脚本和测试；
+- 只有在精确定位到目标代码后才会修改已安装的程序，定位失败则不做任何改动；
+- 修改前备份所有涉及的文件，一条命令即可回滚；
+- 幂等，重复执行不会出问题。
 
-## Patches
+## 补丁列表
 
-| Patch | Problem | Tested on |
+| 补丁 | 解决的问题 | 已测试环境 |
 |---|---|---|
-| [split-toolcall-fix](split-toolcall-fix/) | Tool calls from Gemini through some OpenAI-compatible proxies fail: one call is split in two (`Read` with no arguments, then an unknown tool named `tool`), or parallel calls are concatenated into one with invalid JSON arguments. | PI-Desktop 0.23.0, Linux |
+| [split-toolcall-fix](split-toolcall-fix/) | 通过部分 OpenAI 兼容中转使用 Gemini 时工具调用失败：一次调用被拆成两条（无参数的 `Read`，外加一个名为 `tool` 的未知工具），或多个并行调用被拼接成一条、参数变成非法 JSON。 | PI-Desktop 0.23.0，Linux |
 
-## Important notes
+## 注意事项
 
-- These are unofficial patches. They are not affiliated with or endorsed by the PI-Desktop project.
-- Updating PI-Desktop replaces the patched files. Re-apply the patch after every update.
-- Always restart PI-Desktop after applying or reverting a patch; the agent runtime is loaded only at startup.
-- Where possible, report the underlying problem upstream as well. A patch here is a workaround, not a fix at the source.
+- 本仓库为非官方补丁，与 PI-Desktop 项目无关，也未获其认可。
+- 升级 PI-Desktop 会覆盖已打补丁的文件，每次升级后请重新执行补丁。
+- 打补丁或回滚后，务必重启 PI-Desktop：agent 运行时只在启动时加载。
+- 条件允许时，也请向上游反馈根本问题。这里的补丁只是绕行方案，并非源头修复。
 
-## License
+## 许可证
 
 [MIT](LICENSE)

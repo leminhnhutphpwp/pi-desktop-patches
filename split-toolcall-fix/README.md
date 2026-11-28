@@ -1,140 +1,119 @@
 # split-toolcall-fix
 
-Fixes PI-Desktop tool calls that fail when a Gemini model is used through an OpenAI-compatible proxy that
-mangles streamed function calls, either by splitting one call into two items or by concatenating several
-parallel calls into one.
+修复 PI-Desktop 通过 OpenAI 兼容中转调用 Gemini 时工具调用失败的问题。这类中转会把流式返回的函数调用拼装错误：要么把一次调用拆成两条，要么把多个并行调用拼成一条。
 
-## Symptoms
+## 现象
 
-With an affected provider, most tool calls in a session fail. There are two patterns.
+使用受影响的服务商时，会话中的大部分工具调用都会失败，常见两种情况。
 
-**Calls failing in pairs** (defect A):
+**调用成对失败**（缺陷 A）：
 
 ```
 Read                                   Failed   Invalid arguments for Read: `path` is required
 Used tools/art/extract_map.py          Failed   Tool tool not found
 ```
 
-**A single call failing when the model wanted several of the same tool** (defect B), for example two
-files written in parallel:
+**模型想并行调用同一个工具多次时，只出现一条失败的调用**（缺陷 B），例如同时写两个文件：
 
 ```
 Wrote                                  Failed   Invalid arguments for tool "Write":
                                                 Unexpected non-whitespace character after JSON at position 8909
 ```
 
-In one real session, 344 of 372 tool calls (92%) made by the Gemini model failed this way, while GPT models
-on the same session and machine were unaffected.
+在一个真实会话中，Gemini 模型发起的 372 次工具调用里有 344 次（92%）以上述方式失败；同一会话、同一台机器上的 GPT 模型则完全正常。
 
-## Root cause
+## 根本原因
 
-The problem is in the proxy, not in Gemini and not in PI-Desktop. Gemini streams a function call's name and
-its arguments in separate chunks, and the affected proxy reassembles them incorrectly.
+问题出在中转，而不是 Gemini，也不是 PI-Desktop。Gemini 在流式输出时，会把函数调用的名称和参数分成不同的数据块发送，受影响的中转没能正确地把它们重新拼装起来。
 
-**Defect A: one call split into two.** Each chunk is emitted as its own function call:
+**缺陷 A：一次调用被拆成两条。** 每个数据块都被当成一次独立的函数调用发出：
 
-| # | `name` | `arguments` | Result in PI |
+| # | `name` | `arguments` | 在 PI 中的结果 |
 |---|---|---|---|
-| 1 | `Read` | `{}` | runs `Read` without a path and fails validation |
-| 2 | `tool` (sometimes empty) | `{"path": "docs/a.md"}` | fails, no tool is named `tool` |
+| 1 | `Read` | `{}` | 不带路径执行 `Read`，参数校验失败 |
+| 2 | `tool`（有时为空） | `{"path": "docs/a.md"}` | 失败，因为不存在名为 `tool` 的工具 |
 
-**Defect B: parallel calls concatenated into one.** When the model calls the same tool several times in
-one turn, the proxy emits a single function call whose arguments are the JSON objects back to back:
+**缺陷 B：多个并行调用被拼成一条。** 模型在同一轮中多次调用同一个工具时，中转只发出一条函数调用，其参数是几个 JSON 对象首尾相接：
 
 ```
 name: "Write"
 arguments: {"path": "a.py", "content": "..."}{"path": "b.py", "content": "..."}
 ```
 
-This is not valid JSON, so PI rejects the call and neither file is written.
+这不是合法的 JSON，PI 因此拒绝该调用，两个文件都不会被写入。
 
-The behaviour was reproduced directly against the proxy, outside PI-Desktop:
+以上行为已脱离 PI-Desktop、直接请求中转复现：
 
-| Proxy endpoint | Non-streaming | Streaming |
+| 中转接口 | 非流式 | 流式 |
 |---|---|---|
-| `/v1/responses` | wrong: defect B | wrong: defect A, sometimes defect B |
-| `/v1/chat/completions` | not tested | wrong: defect A |
-| `/v1/messages` (Anthropic format) | correct | wrong: defect A |
-| `/v1beta/models/...:generateContent` (Gemini format) | correct | wrong: defect A |
+| `/v1/responses` | 错误：缺陷 B | 错误：缺陷 A，有时出现缺陷 B |
+| `/v1/chat/completions` | 未测试 | 错误：缺陷 A |
+| `/v1/messages`（Anthropic 格式） | 正常 | 错误：缺陷 A |
+| `/v1beta/models/...:generateContent`（Gemini 格式） | 正常 | 错误：缺陷 A |
 
-Every streaming endpoint is affected, so switching the provider's API style in PI-Desktop does not help.
+所有流式接口都受影响，因此在 PI-Desktop 里切换服务商的 API 类型并不能解决问题。
 
-## The fix
+## 修复方式
 
-The script adds a repair step to PI-Desktop's OpenAI Responses stream parser
-(`resources/agent-runtime/chunks/<hash>.js`). It runs once the response is complete, before PI decides which
-tools to run, and fixes the assistant message in two passes:
+脚本在 PI-Desktop 的 OpenAI Responses 流解析器（`resources/agent-runtime/chunks/<hash>.js`）中加入一个修复步骤。该步骤在响应接收完毕后、PI 决定执行哪些工具之前运行，分两遍修正助手消息：
 
-1. **Split concatenated arguments (defect B).** If a tool call's arguments failed to parse and the raw text
-   is two or more complete JSON objects back to back, the call is replaced by one call per object, all with
-   the same tool name. The first keeps the original id; the others get a derived id (`<id>_part1`, ...).
-   The splitter respects JSON strings, so braces and quotes inside file contents are handled correctly.
-2. **Merge split calls (defect A).** A tool call with a real name and **no** arguments, immediately followed
-   by a call named `tool` (or with an empty name) **with** arguments, becomes a single call with the first
-   call's name and the second call's arguments.
+1. **拆分拼接的参数（缺陷 B）。** 如果某个工具调用的参数解析失败，且原始文本是两个或以上首尾相接的完整 JSON 对象，就把这条调用替换为每个对象各一条调用，工具名保持不变。第一条沿用原 id，其余使用派生 id（`<id>_part1`……）。拆分时会正确识别 JSON 字符串，文件内容中的花括号和引号不会造成误判。
+2. **合并被拆开的调用（缺陷 A）。** 一条有真实名称但**没有**参数的工具调用，如果紧跟着一条名为 `tool`（或名称为空）且**带有**参数的调用，就合并为一条：名称取前者，参数取后者。
 
-Everything else passes through unchanged, including legitimate calls that take no arguments and arguments
-that are invalid for any other reason.
-The provider configuration, API keys and network traffic are not touched.
+其他内容原样保留，包括本就不需要参数的正常调用，以及因其他原因导致参数非法的调用。服务商配置、API 密钥和网络请求均不受影响。
 
-## Requirements
+## 环境要求
 
-- PI-Desktop installed on Linux (default location `/opt/PI-Desktop`). Other platforms should work with
-  `--dir`, but have not been tested.
-- Python 3.8 or newer.
-- Node.js 18 or newer, only for running the test.
-- The affected provider configured with the **OpenAI Responses** API style. The patch covers that parser
-  only; keep the provider on `/v1/responses`.
+- 在 Linux 上安装的 PI-Desktop（默认路径 `/opt/PI-Desktop`）。其他平台配合 `--dir` 理论上可用，但未经测试。
+- Python 3.8 及以上。
+- Node.js 18 及以上，仅运行测试时需要。
+- 受影响的服务商需使用 **OpenAI Responses** API 类型。补丁只覆盖该解析器，请保持服务商使用 `/v1/responses`。
 
-## Usage
+## 使用方法
 
-Apply (writing to `/opt` requires root):
+打补丁（写入 `/opt` 需要 root 权限）：
 
 ```bash
 sudo python3 fix-split-toolcalls.py
 ```
 
-Then fully quit and reopen PI-Desktop.
+然后彻底退出并重新打开 PI-Desktop。
 
-Check status:
+查看状态：
 
 ```bash
 python3 fix-split-toolcalls.py --check
 ```
 
-Revert to the original file:
+回滚到原始文件：
 
 ```bash
 sudo python3 fix-split-toolcalls.py --revert
 ```
 
-For a non-default install location, add `--dir /path/to/PI-Desktop` to any command.
+如果 PI-Desktop 不在默认路径，在任意命令后加上 `--dir /path/to/PI-Desktop`。
 
-### Upgrading from an earlier version of this patch
+### 从旧版补丁升级
 
-Run the apply command again. The script detects the older patch, rebuilds from the `.orig` backup and
-applies the current version. `--check` reports `older patch, re-run to upgrade` until you do.
+重新执行打补丁命令即可。脚本会识别旧版补丁，先从 `.orig` 备份还原，再应用当前版本。升级之前，`--check` 会显示 `older patch, re-run to upgrade`。
 
-### After updating PI-Desktop
+### 升级 PI-Desktop 之后
 
-An update replaces the patched file. Run the apply command again. If the new build has changed the code
-the script looks for, it reports that it could not find the patch site and modifies nothing.
-In that case, see [PROMPT.md](PROMPT.md) for adapting the patch with a coding agent.
+升级会覆盖已打补丁的文件，请重新执行打补丁命令。如果新版本改动了脚本要查找的代码，脚本会提示找不到补丁位置，且不做任何修改。这种情况下，请参考 [PROMPT.md](PROMPT.md)，借助编程 agent 让补丁适配新版本。
 
-## Testing
+## 测试
 
-`test/e2e.mjs` loads PI-Desktop's own parser and feeds it simulated streams that reproduce the proxy's
-output. It does not call any network service.
+`test/e2e.mjs` 会加载 PI-Desktop 自带的解析器，向其输入模拟中转输出的数据流，不会访问任何网络服务。
 
 ```bash
-# On an unpatched install, confirm the bug is reproduced:
+# 在未打补丁的安装上，确认能复现问题：
 node test/e2e.mjs /opt/PI-Desktop/resources/agent-runtime/chunks --expect-unpatched
 
-# After patching, confirm the fix:
+# 打补丁之后，确认问题已修复：
 node test/e2e.mjs /opt/PI-Desktop/resources/agent-runtime/chunks
 ```
 
-Expected output after patching:
+打补丁后的预期输出：
 
 ```
 PASS  split stream, one call
@@ -151,24 +130,19 @@ PASS  normal stream, including a call without arguments
 all cases passed
 ```
 
-Finally, after restarting PI-Desktop, start a session with the Gemini model and ask it to read a file.
-The `Read` calls should no longer fail.
+最后，重启 PI-Desktop，用 Gemini 模型新建一个会话，让它读取一个文件、再同时写入两个文件。`Read` 和 `Write` 调用都不应再失败。
 
-## Limitations
+## 局限
 
-- Only the OpenAI Responses parser is patched. Chat Completions, Anthropic and Gemini API styles are not.
-- The repair relies on the proxy's current output shapes described above. If a proxy mangles calls
-  differently, this patch will not match them.
-- Calls created by splitting concatenated arguments carry derived ids that the proxy never issued. This has
-  not yet been verified in a live multi-turn session; a strict proxy could reject them on the next turn.
-- A real tool literally named `tool` would be affected by the merge. PI-Desktop ships no such tool.
-- The streaming UI may briefly show the two halves of a call before the merged call runs.
+- 只修补了 OpenAI Responses 解析器，Chat Completions、Anthropic 和 Gemini 这几种 API 类型未做处理。
+- 修复依赖上文描述的中转输出形态。如果某个中转以其他方式拼错调用，本补丁无法识别。
+- 拆分拼接参数后生成的调用带有中转从未签发过的派生 id。这一点尚未在真实的多轮会话中验证，较严格的中转可能会在下一轮拒绝这些 id。
+- 如果真有一个名字就叫 `tool` 的工具，会受到合并逻辑的影响。PI-Desktop 自带的工具中没有这个名字。
+- 流式界面在执行合并后的调用之前，可能会短暂显示被拆开的两半。
 
-## How it was verified
+## 验证过程
 
-- Split-call behaviour reproduced with direct requests to the proxy (table above).
-- `test/e2e.mjs` run against PI-Desktop 0.23.0: the unpatched parser reproduces both defects, the patched
-  parser produces correct calls, and well-formed calls are unchanged.
-- Real failing arguments captured from a PI-Desktop session (two parallel `Write` calls, about 11 KB of
-  Python source) are split into the two intended calls with their full contents.
-- `--revert` restores a byte-identical copy of the original file.
+- 通过直接请求中转，复现了拆分调用的行为（见上表）。
+- 在 PI-Desktop 0.23.0 上运行 `test/e2e.mjs`：未打补丁的解析器能复现两种缺陷，打补丁后的解析器输出正确的调用，格式正常的调用保持不变。
+- 从 PI-Desktop 会话中截取的真实失败参数（两个并行的 `Write` 调用，约 11 KB 的 Python 源码）被正确拆分成原本意图的两次调用，内容完整。
+- `--revert` 能还原出与原始文件逐字节一致的副本。
