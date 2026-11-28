@@ -42,6 +42,8 @@ arguments: {"path": "a.py", "content": "..."}{"path": "b.py", "content": "..."}
 
 这不是合法的 JSON，PI 因此拒绝该调用，两个文件都不会被写入。
 
+**两种缺陷同时出现。** 中转有时会先发出无参数的 `Read {}`，再发出一条名为 `tool`、参数为多个 JSON 对象首尾相接的调用。此时拆出来的每一条调用都应归属 `Read`。
+
 以上行为已脱离 PI-Desktop、直接请求中转复现：
 
 | 中转接口 | 非流式 | 流式 |
@@ -59,6 +61,8 @@ arguments: {"path": "a.py", "content": "..."}{"path": "b.py", "content": "..."}
 
 1. **拆分拼接的参数（缺陷 B）。** 如果某个工具调用的参数解析失败，且原始文本是两个或以上首尾相接的完整 JSON 对象，就把这条调用替换为每个对象各一条调用，工具名保持不变。第一条沿用原 id，其余使用派生 id（`<id>_part1`……）。拆分时会正确识别 JSON 字符串，文件内容中的花括号和引号不会造成误判。
 2. **合并被拆开的调用（缺陷 A）。** 一条有真实名称但**没有**参数的工具调用，如果紧跟着一条名为 `tool`（或名称为空）且**带有**参数的调用，就合并为一条：名称取前者，参数取后者。
+
+两种缺陷同时出现时，第 1 遍从 `tool` 调用中拆出的所有调用，在第 2 遍合并时都会取得前一条调用的名称。
 
 其他内容原样保留，包括本就不需要参数的正常调用，以及因其他原因导致参数非法的调用。服务商配置、API 密钥和网络请求均不受影响。
 
@@ -124,6 +128,8 @@ PASS  concatenated arguments, two parallel calls
       got:  [["Write",{"path":"a.py","content":"x"}],["Write",{"path":"b.py","content":"y"}]]
 PASS  concatenated arguments with braces and quotes inside strings
       got:  [...]
+PASS  split and concatenated at once, three parallel calls
+      got:  [["Read",{"path":"a.gd","limit":150}],["Read",{"path":"b.gd"}],["Read",{"path":"c.py","offset":120}]]
 PASS  normal stream, including a call without arguments
       got:  [["Read",{"path":"x"}],["TodoWrite",{}],["Glob",{"pattern":"*"}]]
 
@@ -146,6 +152,7 @@ all cases passed
 - 在 PI-Desktop 0.23.0 上运行 `test/e2e.mjs`：未打补丁的解析器能复现两种缺陷，打补丁后的解析器输出正确的调用，格式正常的调用保持不变。
 - 从 PI-Desktop 会话中截取的真实失败参数（两个并行的 `Write` 调用，约 11 KB 的 Python 源码）被正确拆分成原本意图的两次调用，内容完整。
 - `--revert` 能还原出与原始文件逐字节一致的副本。
+- 两种缺陷同时出现的情况来自真实会话：一次 `Read {}` 之后紧跟一条带 3–5 个拼接参数的 `tool` 调用。旧版补丁只修好了第一条，其余仍报 `Tool tool not found`；当前版本的测试用例复现了该场景，旧版失败、新版通过。
 - 在真实的 PI-Desktop 会话中实测（重启后，Gemini 模型共发起 28 次工具调用）：
   - 27 次成功；唯一一次失败是命令本身出错（Python 导入路径问题），与中转无关，模型在下一轮已自行修正。
   - 不再出现 `path is required` 或 `Tool tool not found` 之类的错误。

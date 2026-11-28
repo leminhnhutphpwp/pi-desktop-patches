@@ -68,6 +68,20 @@ function concatenatedStream(name, argList) {
   ];
 }
 
+// Both defects at once: "<name> {}" followed by a "tool" item with concatenated arguments.
+function splitAndConcatenatedStream(name, argList) {
+  const args = argList.join("");
+  return [
+    { type: "response.created", response: { id: "r_both" } },
+    { type: "response.output_item.added", output_index: 0, item: item(0, name, "", "in_progress") },
+    { type: "response.output_item.done", output_index: 0, item: item(0, name, "{}", "completed") },
+    { type: "response.output_item.added", output_index: 1, item: item(1, "tool", "", "in_progress") },
+    { type: "response.function_call_arguments.delta", output_index: 1, item_id: "item_1", delta: args },
+    { type: "response.output_item.done", output_index: 1, item: item(1, "tool", args, "completed") },
+    completed("r_both"),
+  ];
+}
+
 // A well-behaved provider.
 function normalStream(calls) {
   const events = [{ type: "response.created", response: { id: "r_normal" } }];
@@ -122,6 +136,12 @@ const cases = [
       ["Write", { path: "c.py", content: "" }],
     ],
     broken: [["Write", {}]],
+  },
+  {
+    name: "split and concatenated at once, three parallel calls",
+    events: splitAndConcatenatedStream("Read", ['{"path":"a.gd","limit":150}', '{"path":"b.gd"}', '{"path":"c.py","offset":120}']),
+    fixed: [["Read", { path: "a.gd", limit: 150 }], ["Read", { path: "b.gd" }], ["Read", { path: "c.py", offset: 120 }]],
+    broken: [["Read", {}], ["tool", {}]],
   },
   {
     name: "normal stream, including a call without arguments",
