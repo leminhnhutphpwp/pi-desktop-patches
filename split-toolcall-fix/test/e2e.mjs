@@ -55,6 +55,19 @@ function splitStream(calls) {
   return events;
 }
 
+// What the faulty proxy sends for parallel calls to one tool: a single item whose
+// arguments are several JSON objects back to back.
+function concatenatedStream(name, argList) {
+  const args = argList.join("");
+  return [
+    { type: "response.created", response: { id: "r_concat" } },
+    { type: "response.output_item.added", output_index: 0, item: item(0, name, "", "in_progress") },
+    { type: "response.function_call_arguments.delta", output_index: 0, item_id: "item_0", delta: args },
+    { type: "response.output_item.done", output_index: 0, item: item(0, name, args, "completed") },
+    completed("r_concat"),
+  ];
+}
+
 // A well-behaved provider.
 function normalStream(calls) {
   const events = [{ type: "response.created", response: { id: "r_normal" } }];
@@ -71,7 +84,10 @@ async function run(parse, events) {
   const model = { id: "test-model", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
   const stream = (async function* () { yield* events; })();
   await parse(stream, message, { push() {} }, model, {});
-  return message.content.filter((b) => b.type === "toolCall").map((b) => [b.name, b.arguments]);
+  const calls = message.content.filter((b) => b.type === "toolCall");
+  const ids = new Set(calls.map((b) => b.id));
+  if (ids.size !== calls.length) throw new Error(`duplicate tool call ids: ${calls.map((b) => b.id)}`);
+  return calls.map((b) => [b.name, b.arguments]);
 }
 
 const cases = [
@@ -86,6 +102,26 @@ const cases = [
     events: splitStream([["Read", '{"path":"docs/a.md"}'], ["Bash", '{"command":"ls"}']]),
     fixed: [["Read", { path: "docs/a.md" }], ["Bash", { command: "ls" }]],
     broken: [["Read", {}], ["tool", { path: "docs/a.md" }], ["Bash", {}], ["tool", { command: "ls" }]],
+  },
+  {
+    name: "concatenated arguments, two parallel calls",
+    events: concatenatedStream("Write", ['{"path":"a.py","content":"x"}', '{"path":"b.py","content":"y"}']),
+    fixed: [["Write", { path: "a.py", content: "x" }], ["Write", { path: "b.py", content: "y" }]],
+    broken: [["Write", {}]],
+  },
+  {
+    name: "concatenated arguments with braces and quotes inside strings",
+    events: concatenatedStream("Write", [
+      JSON.stringify({ path: "a.py", content: 'd = {"k": "}{"}\n' }),
+      JSON.stringify({ path: "b.py", content: "s = '\\\\\"}'" }),
+      JSON.stringify({ path: "c.py", content: "" }),
+    ]),
+    fixed: [
+      ["Write", { path: "a.py", content: 'd = {"k": "}{"}\n' }],
+      ["Write", { path: "b.py", content: "s = '\\\\\"}'" }],
+      ["Write", { path: "c.py", content: "" }],
+    ],
+    broken: [["Write", {}]],
   },
   {
     name: "normal stream, including a call without arguments",
