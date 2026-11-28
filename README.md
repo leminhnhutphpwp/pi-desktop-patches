@@ -14,7 +14,7 @@ Each patch:
 
 | Patch | Problem | Tested on |
 |---|---|---|
-| [split-toolcall-fix](split-toolcall-fix/) | Tool calls from Gemini through some OpenAI-compatible proxies fail in pairs (`Read` with no arguments, then an unknown tool named `tool`). | PI-Desktop 0.23.0, Linux |
+| [split-toolcall-fix](split-toolcall-fix/) | Tool calls from Gemini through some OpenAI-compatible proxies fail: one call is split in two (`Read` with no arguments, then an unknown tool named `tool`), or parallel calls are concatenated into one with invalid JSON arguments. | PI-Desktop 0.23.0, Linux |
 
 ## Important notes
 

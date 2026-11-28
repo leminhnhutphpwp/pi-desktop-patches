@@ -11,14 +11,17 @@ fail in the same way. Use a different model or tool.
 
 ```text
 Task: patch PI-Desktop (Electron app, installed at /opt/PI-Desktop unless told otherwise) so that tool calls
-split in two by an upstream proxy are merged back into one call.
+mangled by an upstream proxy are repaired before PI executes them.
 
 ## Background (already diagnosed; do not re-investigate)
 - The provider uses the OpenAI Responses API style with streaming.
-- The proxy turns every function call into two consecutive function_call output items:
+- Defect A: the proxy turns a function call into two consecutive function_call output items:
   1. name = the real tool name (e.g. "Read"), arguments = "{}"
   2. name = "tool" (or empty), arguments = the real arguments (e.g. {"path":"docs/a.md"})
-- PI-Desktop executes both, and both fail.
+  PI-Desktop executes both, and both fail.
+- Defect B: parallel calls to the same tool arrive as ONE item whose arguments are several JSON objects back to
+  back ({"path":"a",...}{"path":"b",...}). PI fails to parse them, sets arguments to {} and stores the raw text
+  in the call's `argumentsError` after the line "Received arguments:".
 - Do not change the provider configuration and do not add a proxy. Only patch PI's stream parser.
 
 ## Steps
@@ -29,12 +32,13 @@ split in two by an upstream proxy are merged back into one call.
    and stopReason and contains an expression like
    `<msg>.content.some(h=>h.type==="toolCall")&&<msg>.stopReason==="stop"&&(<msg>.stopReason="toolUse")`.
    Variable names are minified; identify the variable holding the assistant message.
-3. Append this function to the END of the file (declarations are hoisted; keep ES module imports first):
-   /*pi-split-toolcall-fix*/function __piMergeSplitToolCalls(c){if(!Array.isArray(c))return;for(let i=0;i<c.length-1;i++){let a=c[i],b=c[i+1];if(a&&b&&a.type==="toolCall"&&b.type==="toolCall"&&a.name&&a.name!=="tool"&&(b.name==="tool"||!b.name)&&(!a.arguments||Object.keys(a.arguments).length===0)&&b.arguments&&Object.keys(b.arguments).length>0){b.name=a.name;if(a.namespace!==void 0&&b.namespace===void 0)b.namespace=a.namespace;c.splice(i,1);}}}
+3. Append the JavaScript held in MERGE_SOURCE in fix-split-toolcalls.py to the END of the file (declarations are
+   hoisted; keep ES module imports first). It defines __piMergeSplitToolCalls, which first splits
+   concatenated arguments (defect B) into one call per JSON object, then merges split pairs (defect A).
 4. Call `__piMergeSplitToolCalls(<msg>.content),` immediately before the `.content.some(...)` expression from
    step 2, so the merge runs after the stream completes and before tools are executed.
-5. Back up the original as `<file>.orig` before writing. If the file already contains
-   /*pi-split-toolcall-fix*/, report "already patched" and stop.
+5. Back up the original as `<file>.orig` before writing. If the file already contains the current marker
+   (see MARKER in the script), report "already patched" and stop.
 6. Update the ANCHOR regular expression in fix-split-toolcalls.py so the script handles the new build, and keep
    its --check and --revert options working.
 
