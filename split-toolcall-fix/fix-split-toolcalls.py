@@ -8,6 +8,7 @@ in two ways:
         name="Read", arguments="{}"  then  name="tool" (or ""), arguments='{"path": ...}'
   * parallel calls to the same tool concatenated into one item:
         name="Write", arguments='{"path": "a", ...}{"path": "b", ...}'
+  * both at once: name="Read", arguments="{}"  then  name="tool", arguments='{...}{...}{...}'
 
 PI-Desktop rejects or misroutes these calls. This patch adds a repair step to
 PI's OpenAI Responses stream parser that restores one well-formed call per
@@ -28,8 +29,8 @@ import re
 import shutil
 import sys
 
-MARKER = "/*pi-split-toolcall-fix v2*/"
-LEGACY_MARKERS = ("/*pi-split-toolcall-fix*/",)  # earlier versions, upgraded automatically
+MARKER = "/*pi-split-toolcall-fix v3*/"
+LEGACY_MARKERS = ("/*pi-split-toolcall-fix v2*/", "/*pi-split-toolcall-fix*/",)  # earlier versions, upgraded automatically
 PARSER_SIGNATURE = "OpenAI Responses stream ended before a terminal response event"
 MERGE_FN = "__piMergeSplitToolCalls"
 
@@ -38,6 +39,8 @@ MERGE_FN = "__piMergeSplitToolCalls"
 #     parse; PI keeps the raw text in argumentsError. Split it into one call per object.
 #  2. One call split into two items: "<name> {}" followed by "tool"/"" with the
 #     arguments. Merge the pair into a single call.
+#  Both can happen at once: "<name> {}" followed by a "tool" item whose arguments
+#  are concatenated. Every call split out of that item then takes "<name>".
 MERGE_SOURCE = MARKER + r"""
 function __piSplitJsonObjects(t){let out=[],depth=0,inStr=false,esc=false,start=-1;
 for(let i=0;i<t.length;i++){let ch=t[i];
@@ -48,7 +51,7 @@ else if(ch==="}"){depth--;if(depth<0)return null;if(depth===0){out.push(t.slice(
 else if(depth===0&&!/\s/.test(ch))return null;}
 if(depth!==0||inStr||out.length<2)return null;
 try{return out.map(x=>{let o=JSON.parse(x);if(typeof o!=="object"||o===null||Array.isArray(o))throw 0;return o;});}catch{return null;}}
-function __piMergeSplitToolCalls(c){if(!Array.isArray(c))return;
+function __piMergeSplitToolCalls(c){if(!Array.isArray(c))return;let groups=new Map();
 for(let i=0;i<c.length;i++){let a=c[i];
 if(!a||a.type!=="toolCall"||typeof a.argumentsError!=="string")continue;
 let k=a.argumentsError.indexOf("Received arguments:\n");if(k<0)continue;
@@ -56,12 +59,13 @@ let parts=__piSplitJsonObjects(a.argumentsError.slice(k+20));if(!parts)continue;
 let [cid,iid]=String(a.id).split("|");
 let calls=parts.map((args,n)=>{let b={...a,arguments:args};delete b.argumentsError;
 if(n>0)b.id=cid+"_part"+n+(iid!==void 0?"|"+iid+"_part"+n:"");return b;});
-c.splice(i,1,...calls);i+=calls.length-1;}
+for(let b of calls)groups.set(b,calls);c.splice(i,1,...calls);i+=calls.length-1;}
 for(let i=0;i<c.length-1;i++){let a=c[i],b=c[i+1];
 if(a&&b&&a.type==="toolCall"&&b.type==="toolCall"&&a.name&&a.name!=="tool"&&(b.name==="tool"||!b.name)
 &&(!a.arguments||Object.keys(a.arguments).length===0)&&!a.argumentsError
 &&b.arguments&&Object.keys(b.arguments).length>0){
-b.name=a.name;if(a.namespace!==void 0&&b.namespace===void 0)b.namespace=a.namespace;c.splice(i,1);}}}
+for(let x of groups.get(b)||[b])if(x.name==="tool"||!x.name){x.name=a.name;
+if(a.namespace!==void 0&&x.namespace===void 0)x.namespace=a.namespace;}c.splice(i,1);}}}
 """
 
 # The finalizer of the Responses parser promotes stopReason "stop" to "toolUse"
